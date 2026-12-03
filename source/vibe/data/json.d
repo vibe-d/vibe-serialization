@@ -120,7 +120,31 @@ struct Json {
 		Type m_type = Type.undefined;
 
 		version (VibeJsonFieldNames) {
-			string m_name;
+			// Where this value sits in its parent, spread over the padding after m_type so that
+			// Json is no larger than with a plain string name. A null m_pathKey marks an array
+			// index, which is kept in m_pathLength; m_pathLength == uint.max then marks a shared
+			// node, and m_pathParent is the node holding the position of this container.
+			uint m_pathLength;
+			const(PathNode)* m_pathParent;
+			immutable(char)* m_pathKey;
+		}
+	}
+
+	// Linked path of a value, so that field names are only built when an error is reported.
+	// A null key pointer marks an array index, which is stored in the key length.
+	// Keys and indexes beyond what Json stores inline are cut short, only the reported name suffers.
+	version (VibeJsonFieldNames) private static struct PathNode {
+		const(PathNode)* parent;
+		string key;
+
+		static PathNode member(const(PathNode)* parent, string key) nothrow
+		{
+			return PathNode(parent, key.ptr ? key : "");
+		}
+
+		static PathNode element(const(PathNode)* parent, size_t index) nothrow @trusted
+		{
+			return PathNode(parent, (cast(immutable(char)*)null)[0 .. index]);
 		}
 	}
 
@@ -200,9 +224,21 @@ struct Json {
 	/// ditto
 	this(string v) nothrow @trusted { zeroFields; m_type = Type.string; m_string = v; }
 	/// ditto
-	this(Json[] v) nothrow @trusted { zeroFields; m_type = Type.array; m_array = v; }
+	this(Json[] v) nothrow @trusted
+	{
+		zeroFields;
+		m_type = Type.array;
+		m_array = v;
+		version (VibeJsonFieldNames) positionChildren();
+	}
 	/// ditto
-	this(Json[string] v) nothrow @trusted { zeroFields; m_type = Type.object; m_object = v; }
+	this(Json[string] v) nothrow @trusted
+	{
+		zeroFields;
+		m_type = Type.object;
+		m_object = v;
+		version (VibeJsonFieldNames) positionChildren();
+	}
 
 	// used internally for UUID serialization support
 	private this(UUID v) nothrow { this(v.toString()); }
@@ -289,12 +325,7 @@ struct Json {
 		runDestructors();
 		m_type = Type.array;
 		m_array = v;
-		version (VibeJsonFieldNames) {
-			try {
-				foreach (idx, ref av; m_array)
-					av.m_name = format("%s[%s]", m_name, idx);
-			} catch (Exception e) assert(false, e.msg);
-		}
+		version (VibeJsonFieldNames) positionChildren();
 		return v;
 	}
 	/// ditto
@@ -303,12 +334,7 @@ struct Json {
 		runDestructors();
 		m_type = Type.object;
 		m_object = v;
-		version (VibeJsonFieldNames) {
-			try {
-				foreach (key, ref av; m_object)
-					av.m_name = format("%s.%s", m_name, key);
-			} catch (Exception e) assert(false, e.msg);
-		}
+		version (VibeJsonFieldNames) positionChildren();
 		return v;
 	}
 
@@ -379,7 +405,7 @@ struct Json {
 		if( auto pv = key in m_object ) return *pv;
 		Json ret = Json.undefined;
 		ret.m_string = key;
-		version (VibeJsonFieldNames) ret.m_name = format("%s.%s", m_name, key);
+		version (VibeJsonFieldNames) if (!__ctfe) ret.setPosition(PathNode.member(m_hasNode ? m_pathParent : new const PathNode(position.tupleof), key));
 		return ret;
 	}
 	/// ditto
@@ -399,7 +425,7 @@ struct Json {
 		nv.m_type = Type.undefined;
 		assert(nv.type == Type.undefined);
 		nv.m_string = key;
-		version (VibeJsonFieldNames) nv.m_name = format("%s.%s", m_name, key);
+		version (VibeJsonFieldNames) nv.setPosition(PathNode.member(selfNode, key));
 		return *nv;
 	}
 
@@ -1237,8 +1263,10 @@ struct Json {
 
 		string name;
 		version (VibeJsonFieldNames) {
-			if (m_name.length) name = m_name ~ " of type " ~ m_type.enumToString;
-			else name = "JSON of type " ~ m_type.enumToString;
+			string path;
+			for (auto node = new const PathNode(position.tupleof); node.parent; node = node.parent)
+				path = (node.key.ptr ? "." ~ node.key : format("[%s]", node.key.length)) ~ path;
+			name = (path.length ? path : "JSON") ~ " of type " ~ m_type.enumToString;
 		} else name = "JSON of type " ~ m_type.enumToString;
 
 		string expected;
@@ -1252,6 +1280,57 @@ struct Json {
 
 		if (!op.length) throw new JSONException(format("Got %s, expected %s.", name, expected));
 		else throw new JSONException(format("Got %s, expected %s for %s.", name, expected, op));
+	}
+
+	version (VibeJsonFieldNames) {
+		private enum noNodeLength = uint.max;
+
+		private bool m_hasNode() const nothrow { return m_pathKey is null && m_pathLength == noNodeLength; }
+
+		// the path of this value, whether or not it has a shared node
+		private PathNode position() const nothrow @trusted
+		{
+			return m_hasNode ? *m_pathParent : PathNode(m_pathParent, m_pathKey[0 .. m_pathLength]);
+		}
+
+		// The node shared by the children of this container, created on first use.
+		// The parser builds children before their parent, so the parent later moves
+		// this node in place instead of visiting every child again.
+		private const(PathNode)* selfNode() nothrow @trusted
+		{
+			if (__ctfe) return null;
+			if (!m_hasNode) {
+				m_pathParent = new PathNode(position.tupleof);
+				m_pathKey = null;
+				m_pathLength = noNodeLength;
+			}
+			return m_pathParent;
+		}
+
+		// moves this value, and the children already pointing at it, to a new position
+		// @trusted: the shared node is only ever allocated mutable by selfNode
+		private void setPosition(PathNode pos) nothrow @trusted
+		{
+			if (__ctfe) return; // positions would make otherwise equal values differ
+			if (m_hasNode) *cast(PathNode*)m_pathParent = pos;
+			else {
+				m_pathParent = pos.parent;
+				m_pathKey = pos.key.ptr;
+				m_pathLength = cast(uint)(pos.key.length < noNodeLength ? pos.key.length : noNodeLength - (pos.key.ptr is null));
+			}
+		}
+
+		// points every child of this container at its key or index
+		private void positionChildren() nothrow @trusted
+		{
+			if (__ctfe) return;
+			if (m_type == Type.array)
+				foreach (idx, ref av; m_array)
+					av.setPosition(PathNode.element(selfNode, idx));
+			else
+				foreach (key, ref av; m_object)
+					av.setPosition(PathNode.member(selfNode, key));
+		}
 	}
 
 	private void initBigInt()
@@ -1287,6 +1366,103 @@ struct Json {
 	{
 		assert(m_type >= Type.Undefined && m_type <= Type.Object);
 	}*/
+}
+
+// pinned so that enabling field names does not grow Json beyond a plain string name (more on 32-bit)
+version (VibeJsonFieldNames) @safe unittest {
+	static assert(Json.sizeof <= Json.FillerType.sizeof + size_t.sizeof + (size_t.sizeof == 8 ? 2 : 3) * size_t.sizeof,
+		"Json grew past the footprint of a string field name");
+}
+
+version (VibeJsonFieldNames) @safe unittest { // full path in type errors of nested parsed objects
+	auto json = parseJsonString(`{"a":{"b":{"c":1}}}`);
+	auto ex = collectException!JSONException(json["a"]["b"]["c"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .a.b.c of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // array index inside a parsed object
+	auto json = parseJsonString(`{"l":[1,{"x":true}]}`);
+	auto ex = collectException!JSONException(json["l"][1]["x"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .l[1].x of type bool_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // parsed top-level array
+	auto json = parseJsonString(`[[1]]`);
+	auto ex = collectException!JSONException(json[0][0].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got [0][0] of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // hand-built nested object
+	Json json = Json.emptyObject;
+	json["a"] = Json.emptyObject;
+	json["a"]["b"] = 1;
+	auto ex = collectException!JSONException(json["a"]["b"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .a.b of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // object assigned as a whole value
+	Json json = Json.emptyObject;
+	json["a"] = ["b": Json([Json(1), Json(2)])];
+	auto ex = collectException!JSONException(json["a"]["b"][1].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .a.b[1] of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // array assigned as a whole value
+	Json list = Json.emptyArray;
+	list = [Json(["x": Json(1)])];
+	auto ex = collectException!JSONException(list[0]["x"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got [0].x of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // subtree moved under another key reports the new path
+	auto other = parseJsonString(`{"deep":{"leaf":1}}`);
+	Json json = Json.emptyObject;
+	json["x"] = other["deep"];
+	auto ex = collectException!JSONException(json["x"]["leaf"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .x.leaf of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // const access to a missing key
+	Json json = Json.emptyObject;
+	json["a"] = Json.emptyObject;
+	const cjson = json;
+	auto ex = collectException!JSONException(cjson["a"]["missing"].get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .a.missing of type undefined, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // unnamed root
+	auto ex = collectException!JSONException(Json(1).get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got JSON of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @safe unittest { // copy of a child keeps its path
+	auto json = parseJsonString(`{"a":{"b":1}}`);
+	auto child = json["a"]["b"];
+	auto ex = collectException!JSONException(child.get!string);
+	assert(ex !is null);
+	assert(ex.msg == "Got .a.b of type int_, expected string.", ex.msg);
+}
+
+version (VibeJsonFieldNames) @trusted unittest { // parsing does not allocate for field names
+	import core.memory : GC;
+	static if (__traits(hasMember, GC.Stats, "allocatedInCurrentThread")) {
+		enum doc = `{"name":"alpha","type":"x","number":3,"tags":["a","b"],"visibility":{"team":"t","isPublic":true}}`;
+		parseJsonString(doc); // warm up
+		auto before = GC.stats().allocatedInCurrentThread;
+		auto json = parseJsonString(doc);
+		auto used = GC.stats().allocatedInCurrentThread - before;
+		// measured 1632 bytes with lazy names, 1968 with eager names (1280 without VibeJsonFieldNames)
+		assert(used <= 1700, used.to!string);
+	}
 }
 
 @safe unittest { // issue #1234 - @safe toString
