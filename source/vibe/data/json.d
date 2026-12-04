@@ -1324,6 +1324,15 @@ struct Json {
 Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	if (isForwardRange!R)
 {
+	Json[16] initial;
+	auto scratch = JsonScratch(initial[]);
+	return parseJson(range, scratch, line, filename);
+}
+
+/// private: parses one value, collecting the elements of all open arrays in `scratch`
+private Json parseJson(R)(ref R range, ref JsonScratch scratch, scope int* line, string filename)
+	if (isForwardRange!R)
+{
 	Json ret;
 	enforceJson(!range.empty, "JSON string is empty.", filename, 0);
 
@@ -1336,23 +1345,23 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	}
 
 	bool minus = false;
-	switch( range.front ){
+	switch (range.frontUnit) {
 		case 'f':
-			enforceJson(range.save.dropOne.startsWith("alse"),
+			enforceJson(range.startsWithAfterFirst("alse"),
 				"Expected 'false', got '"~range.take(5).to!string~"'.", filename, line);
-			range.popFrontN(5);
+			range.popUnits(5);
 			ret = false;
 			break;
 		case 'n':
-			enforceJson(range.save.dropOne.startsWith("ull"),
+			enforceJson(range.startsWithAfterFirst("ull"),
 				"Expected 'null', got '"~range.take(4).to!string~"'.", filename, line);
-			range.popFrontN(4);
+			range.popUnits(4);
 			ret = null;
 			break;
 		case 't':
-			enforceJson(range.save.dropOne.startsWith("rue"),
+			enforceJson(range.startsWithAfterFirst("rue"),
 				"Expected 'true', got '"~range.take(4).to!string~"'.", filename, line);
-			range.popFrontN(4);
+			range.popUnits(4);
 			ret = true;
 			break;
 
@@ -1373,45 +1382,45 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 			ret = skipJsonString(range);
 			break;
 		case '[':
-			auto arr = appender!(Json[]);
-			range.popFront();
+			auto start = scratch.length;
+			range.popUnit();
 			while (true) {
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
-				if(range.front == ']') break;
-				arr ~= parseJson(range, line, filename);
+				if(range.frontUnit == ']') break;
+				scratch.put(parseJson(range, scratch, line, filename));
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
-				enforceJson(range.front == ',' || range.front == ']',
+				enforceJson(range.frontUnit == ',' || range.frontUnit == ']',
 					format("Expected ']' or ',' - got '%s'.", range.front), filename, line);
-				if( range.front == ']' ) break;
-				else range.popFront();
+				if( range.frontUnit == ']' ) break;
+				else range.popUnit();
 			}
-			range.popFront();
-			ret = arr.data;
+			range.popUnit();
+			ret = scratch.release(start);
 			break;
 		case '{':
 			Json[string] obj;
-			range.popFront();
+			range.popUnit();
 			while (true) {
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing '}' before EOF.", filename, line);
-				if(range.front == '}') break;
+				if(range.frontUnit == '}') break;
 				string key = skipJsonString(range);
 				skipWhitespace(range, line);
-				enforceJson(range.startsWith(":"), "Expected ':' for key '" ~ key ~ "'", filename, line);
-				range.popFront();
+				enforceJson(!range.empty && range.frontUnit == ':', "Expected ':' for key '" ~ key ~ "'", filename, line);
+				range.popUnit();
 				skipWhitespace(range, line);
-				Json itm = parseJson(range, line, filename);
+				Json itm = parseJson(range, scratch, line, filename);
 				obj[key] = itm;
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing '}' before EOF.", filename, line);
-				enforceJson(range.front == ',' || range.front == '}',
+				enforceJson(range.frontUnit == ',' || range.frontUnit == '}',
 					format("Expected '}' or ',' - got '%s'.", range.front), filename, line);
-				if (range.front == '}') break;
-				else range.popFront();
+				if (range.frontUnit == '}') break;
+				else range.popUnit();
 			}
-			range.popFront();
+			range.popUnit();
 			ret = obj;
 			break;
 		default:
@@ -1501,6 +1510,171 @@ Json parseJsonString(string str, string filename = null)
 	// Run at compile time and runtime
 	assert(test());
 	static assert(test());
+}
+
+@safe unittest { // non-ASCII strings and keys survive parsing unchanged
+	auto json = parseJsonString("{\"\u0218\": \"\u0218\u00e9\", \"\U0001F600\": [\"\U0001F600\"]}");
+	assert(json["\u0218"] == Json("\u0218\u00e9"));
+	assert(json["\U0001F600"] == Json([Json("\U0001F600")]));
+}
+
+@safe unittest { // unicode escapes and surrogate pairs are decoded
+	assert(parseJsonString(`"\u0218\u00e9"`).get!string == "\u0218\u00e9");
+	assert(parseJsonString(`"\ud83d\ude00"`).get!string == "\U0001F600");
+	assert(parseJsonString(`"a\ud83d\ude00b"`).get!string == "a\U0001F600b");
+	assert(parseJsonString(`{"\u0218": 1}`) == Json(["\u0218": Json(1)]));
+}
+
+@safe unittest { // every escape sequence is decoded inside strings and keys
+	assert(parseJsonString(`"\"\\\/\b\f\n\r\t"`).get!string == "\"\\/\b\f\n\r\t");
+	assert(parseJsonString(`{"a\tb\n": "c\"d"}`) == Json(["a\tb\n": Json("c\"d")]));
+}
+
+@safe unittest { // all whitespace variants are skipped between tokens
+	assert(parseJsonString("\t[\t1\t,\t2\t]\t") == Json([Json(1), Json(2)]));
+	assert(parseJsonString("\r\n[\r\n1,\r\n2\r\n]\r\n") == Json([Json(1), Json(2)]));
+	assert(parseJsonString("\n\r{\n\r\"a\"\n\r:\n\r1\n\r}\n\r") == Json(["a": Json(1)]));
+	assert(parseJsonString("\r[\r1,\r2\r]\r") == Json([Json(1), Json(2)]));
+	assert(parseJsonString("  \n  true  \n  ") == Json(true));
+}
+
+@safe unittest { // empty and nested containers
+	assert(parseJsonString("[]") == Json.emptyArray);
+	assert(parseJsonString("{}") == Json.emptyObject);
+	assert(parseJsonString(" [ ] ") == Json.emptyArray);
+	assert(parseJsonString(" { } ") == Json.emptyObject);
+	assert(parseJsonString("[[[]]]") == Json([Json([Json.emptyArray])]));
+	assert(parseJsonString("[[],[[]],{}]").length == 3);
+	assert(parseJsonString(`{"a": {"b": {"c": []}}}`)["a"]["b"]["c"] == Json.emptyArray);
+}
+
+@safe unittest { // arrays of mixed types keep their order and types
+	auto json = parseJsonString(`[1, "two", 3.5, true, false, null, [4], {"five": 5}]`);
+	assert(json == Json([Json(1), Json("two"), Json(3.5), Json(true), Json(false), Json(null),
+		Json([Json(4)]), Json(["five": Json(5)])]));
+	assert(json[3].type == Json.Type.bool_);
+	assert(json[5].type == Json.Type.null_);
+}
+
+@safe unittest { // numbers: negatives, big integers, floats and exponents
+	assert(parseJsonString("-0") == Json(0));
+	assert(parseJsonString("-17") == Json(-17));
+	assert(parseJsonString("9223372036854775807") == Json(long.max));
+	assert(parseJsonString("9223372036854775808").type == Json.Type.bigInt);
+	assert(parseJsonString("[99999999999999999999999999, 1]")[0].type == Json.Type.bigInt);
+	assert(parseJsonString("0.5") == Json(0.5));
+	assert(parseJsonString("-1.25") == Json(-1.25));
+	assert(parseJsonString("1e3") == Json(1000.0));
+	assert(parseJsonString("1E+2") == Json(100.0));
+	assert(parseJsonString("25e-1") == Json(2.5));
+	assert(parseJsonString("[1,2.5,-3e1]") == Json([Json(1), Json(2.5), Json(-30.0)]));
+}
+
+@safe unittest { // trailing commas are accepted today
+	assert(parseJsonString("[1,]") == Json([Json(1)]));
+	assert(parseJsonString("[1, 2 , ]") == Json([Json(1), Json(2)]));
+	assert(parseJsonString(`{"a": 1,}`) == Json(["a": Json(1)]));
+}
+
+@safe unittest { // malformed input keeps its exact error messages
+	static string msg(string input, string filename = null)
+	{
+		try parseJsonString(input, filename);
+		catch (JSONException e) return e.msg;
+		return null;
+	}
+
+	assert(msg(`[1`).endsWith("Missing ']' before EOF."));
+	assert(msg(`[`).endsWith("Missing ']' before EOF."));
+	assert(msg(`{"a": 1`).endsWith("Missing '}' before EOF."));
+	assert(msg(`{`).endsWith("Missing '}' before EOF."));
+	assert(msg(`[1 2]`).endsWith("Expected ']' or ',' - got '2'."));
+	assert(msg(`{"a": 1 "b": 2}`).endsWith("Expected '}' or ',' - got '\"'."));
+	assert(msg(`{"a" 1}`).endsWith("Expected ':' for key 'a'"));
+	assert(msg(`{1: 2}`).endsWith("Expected '\"' to start string."));
+	assert(msg(`tru`).endsWith("Expected 'true', got 'tru'."));
+	assert(msg(`[falsy]`).endsWith("Expected 'false', got 'falsy'."));
+	assert(msg(`nul`).endsWith("Expected 'null', got 'nul'."));
+	assert(msg(`"abc`).endsWith("Expected '\"' to terminate string."));
+	assert(msg(`1 2`).endsWith("Expected end of string after JSON value."));
+	assert(msg(``).endsWith("JSON string is empty."));
+	assert(msg(`[1] x`).endsWith("Expected end of string after JSON value."));
+}
+
+@safe unittest { // error messages report the line where the problem is found
+	static string msg(string input, string filename = null)
+	{
+		try parseJsonString(input, filename);
+		catch (JSONException e) return e.msg;
+		return null;
+	}
+
+	assert(msg("[1,\n2,\n3 x", "doc.json") == "doc.json(3): Error: Expected ']' or ',' - got 'x'.");
+	assert(msg("{\r\n\"a\": 1\r\n\"b\": 2}", "doc.json") == "doc.json(3): Error: Expected '}' or ',' - got '\"'.");
+	assert(msg("[\r1,\r2\r", "doc.json") == "doc.json(4): Error: Missing ']' before EOF.");
+	assert(msg("[\n\r1,\n\r\n\r", "doc.json") == "doc.json(4): Error: Missing ']' before EOF.");
+	assert(msg("[\n\t\"\u0218\",\n\t\"\U0001F600\",\n\ttru]", "doc.json") == "doc.json(4): Error: Expected 'true', got 'tru]'.");
+}
+
+@safe unittest { // parseJson reports the line count and leaves the remaining text
+	string text = "[1,\n2]\n\nrest";
+	int line = 0;
+	auto json = parseJson(text, () @trusted { return &line; } ());
+	assert(json == Json([Json(1), Json(2)]));
+	assert(text == "\n\nrest");
+	assert(line == 1);
+}
+
+unittest { // parseJson works with a dchar forward range
+	static struct DcharRange {
+		const(dchar)[] text;
+
+		@property dchar front() { return text[0]; }
+		@property DcharRange save() { return this; }
+		@property bool empty() const { return text.length == 0; }
+		void popFront() { text = text[1 .. $]; }
+	}
+
+	auto range = DcharRange("\t{\"\u0218\": [1, \"\U0001F600\", [], 2.5e1, true],\r\n\"b\": {}}\n"d);
+	auto json = parseJson(range);
+	assert(json == Json(["\u0218": Json([Json(1), Json("\U0001F600"), Json.emptyArray, Json(25.0), Json(true)]), "b": Json.emptyObject]));
+}
+
+@safe unittest { // arrays larger than the scratch buffer keep order, also when nested
+	string text = "[";
+	foreach (i; 0 .. 40) text ~= (i ? "," : "") ~ "[" ~ format("%s,%s", i, i + 1) ~ "]";
+	text ~= "]";
+	auto json = parseJsonString(text);
+	assert(json.length == 40);
+	foreach (i; 0 .. 40) assert(json[i] == Json([Json(i), Json(i + 1)]));
+}
+
+version (VibeJsonFieldNames) {} // field names add their own bookkeeping allocations
+else unittest { // parsing an array allocates no separate Appender block
+	import core.memory : GC;
+
+	static if (__traits(hasMember, GC.Stats, "allocatedInCurrentThread")) {
+		static size_t allocatedBy(string input)
+		{
+			auto before = GC.stats().allocatedInCurrentThread;
+			auto json = parseJsonString(input);
+			auto after = GC.stats().allocatedInCurrentThread;
+			assert(json.length == 3);
+			return after - before;
+		}
+
+		allocatedBy("[1,2,3]"); // warm up
+		auto bytes = allocatedBy("[1,2,3]");
+
+		auto before = GC.stats().allocatedInCurrentThread;
+		auto exact = new Json[3];
+		auto arrayBytes = GC.stats().allocatedInCurrentThread - before;
+
+		// The result array itself is the only allocation. An Appender based
+		// parser needed 288 bytes on 64-bit: the array block plus the Appender
+		// data block and its intermediate growth blocks.
+		assert(bytes <= arrayBytes, format("allocated %s bytes, expected at most %s", bytes, arrayBytes));
+	}
 }
 
 /**
@@ -2833,21 +3007,75 @@ private string skipJsonString(R)(ref R s, int* line = null)
 private void skipWhitespace(R)(ref R s, int* line = null)
 {
 	while (!s.empty) {
-		switch (s.front) {
+		switch (s.frontUnit) {
 			default: return;
-			case ' ', '\t': s.popFront(); break;
+			case ' ', '\t': s.popUnit(); break;
 			case '\n':
-				s.popFront();
-				if (!s.empty && s.front == '\r') s.popFront();
+				s.popUnit();
+				if (!s.empty && s.frontUnit == '\r') s.popUnit();
 				if (line) (*line)++;
 				break;
 			case '\r':
-				s.popFront();
-				if (!s.empty && s.front == '\n') s.popFront();
+				s.popUnit();
+				if (!s.empty && s.frontUnit == '\n') s.popUnit();
 				if (line) (*line)++;
 				break;
 		}
 	}
+}
+
+/// Elements of all arrays that are open during one parseJson call; a single buffer avoids per-frame stack cost.
+private struct JsonScratch {
+	Json[] items;
+	size_t length;
+}
+
+/// Appends an element to the scratch buffer, growing it when full.
+private void put(ref JsonScratch scratch, Json item) @safe
+{
+	if (scratch.length == scratch.items.length) {
+		auto grown = new Json[](scratch.items.length * 2);
+		grown[0 .. scratch.length] = scratch.items[0 .. scratch.length];
+		scratch.items = grown;
+	}
+	scratch.items[scratch.length++] = item;
+}
+
+/// Copies the elements added since `start` into an exact-size array and drops them from the scratch buffer.
+private Json[] release(ref JsonScratch scratch, size_t start) @safe
+{
+	auto result = scratch.items[start .. scratch.length].dup;
+	foreach (ref item; scratch.items[start .. scratch.length]) item = null; // lets the GC collect them; Json.init would allocate
+	scratch.length = start;
+	return result;
+}
+
+/// Returns the first code unit of a string, or the first element of any other range.
+private auto frontUnit(R)(ref R s)
+{
+	static if (isNarrowString!R) return s[0];
+	else return s.front;
+}
+
+/// Drops the first code unit of a string, which is a whole character for ASCII.
+private void popUnit(R)(ref R s)
+{
+	static if (isNarrowString!R) s = s[1 .. $];
+	else s.popFront();
+}
+
+/// Drops the first count code units of a string, which are whole characters for ASCII.
+private void popUnits(R)(ref R s, size_t count)
+{
+	static if (isNarrowString!R) s = s[count .. $];
+	else s.popFrontN(count);
+}
+
+/// Checks the ASCII characters that follow the first character of the range.
+private bool startsWithAfterFirst(R)(R s, string ascii)
+{
+	static if (isNarrowString!R) return s[1 .. $].representation.startsWith(ascii.representation);
+	else return s.dropOne.startsWith(ascii);
 }
 
 private bool isDigit(dchar ch) @safe nothrow pure { return ch >= '0' && ch <= '9'; }
