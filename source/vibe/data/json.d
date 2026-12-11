@@ -1636,6 +1636,9 @@ string serializeToPrettyJson(T)(auto ref T value)
 
 	The same types as for `serializeToJson()` are supported and handled inversely.
 
+	A `JSONException` raised for a nested value has the path of that value
+	prefixed to its message, e.g. `.items[2].value: Got JSON of type string, ...`.
+
 	See_Also: `serializeToJson`, `serializeToJsonString`, `vibe.data.serialization`
 */
 void deserializeJson(T)(ref T dst, Json src)
@@ -1704,6 +1707,19 @@ T deserializeJson(T, R)(R input)
 	assert(serializeToJson(C(123))       == Json("123"));
 	assert(serializeToJson(const D(123)) == serializeToJson(["value": 123]));
 	assert(serializeToJson(D(123))       == serializeToJson(["value": 123]));
+}
+
+@safe unittest { // errors name the path of the failing value
+	static struct Item { int value; }
+	static struct List { Item[] items; int[string] map; }
+	enum typeError = "Got JSON of type string, expected int_, bigInt.";
+	enum numberError = "Digit expected at beginning of number.";
+
+	auto items = `{"items": [{"value": 1}, {"value": "x"}]}`;
+	assert(collectExceptionMsg!JSONException(deserializeJson!List(parseJsonString(items))) == ".items[1].value: " ~ typeError);
+	assert(collectExceptionMsg!JSONException(deserializeJson!List(items)) == ".items[1].value: " ~ numberError);
+	assert(collectExceptionMsg!JSONException(deserializeJson!List(parseJsonString(`{"map": {"key": "x"}}`))) == ".map.key: " ~ typeError);
+	assert(collectExceptionMsg!JSONException(deserializeJson!int(`"x"`)) == numberError);
 }
 
 @safe unittest {
@@ -1867,6 +1883,13 @@ T deserializeJson(T, R)(R input)
 	assert(deserializeJson!V(s).v == u);
 }
 
+private void prependErrorPath(Segment...)(JSONException e, ref bool has_path, Segment segment)
+@safe {
+	// the innermost segment also adds the ": " separator
+	e.msg = text(segment, has_path ? "" : ": ", e.msg);
+	has_path = true;
+}
+
 /**
 	Serializer for a plain Json representation.
 
@@ -1880,6 +1903,7 @@ struct JsonSerializer {
 	private {
 		Json m_current;
 		Json[] m_compositeStack;
+		bool m_hasErrorPath;
 	}
 
 	this(Json data) @safe { m_current = data; }
@@ -1931,7 +1955,11 @@ struct JsonSerializer {
 			}
 
 			m_current = value;
-			field_handler(key);
+			try field_handler(key);
+			catch (JSONException e) {
+				prependErrorPath(e, m_hasErrorPath, ".", key);
+				throw e;
+			}
 		}
 		m_current = old;
 	}
@@ -1944,9 +1972,13 @@ struct JsonSerializer {
 		enforceJson(m_current.type == Json.Type.array, "Expected JSON array, got "~m_current.type.enumToString);
 		auto old = m_current;
 		size_callback(m_current.length);
-		foreach (ent; old.get!(Json[])) {
+		foreach (index, ent; old.get!(Json[])) {
 			m_current = ent;
-			entry_callback();
+			try entry_callback();
+			catch (JSONException e) {
+				prependErrorPath(e, m_hasErrorPath, "[", index, "]");
+				throw e;
+			}
 		}
 		m_current = old;
 	}
@@ -2016,6 +2048,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 	private {
 		R m_range;
 		size_t m_level = 0;
+		bool m_hasErrorPath;
 	}
 
 	template isJsonBasicType(T) { enum isJsonBasicType = std.traits.isNumeric!T || isBoolean!T || isSomeString!T || is(T == typeof(null)) || is(Unqual!T == UUID) || isJsonSerializable!T; }
@@ -2168,7 +2201,11 @@ struct JsonStringSerializer(R, bool pretty = false)
 				enforceJson(!m_range.empty && m_range.front == ':', "Expecting ':', not '"~m_range.front.to!string~"'.");
 				m_range.popFront();
 
-				entry_callback(name);
+				try entry_callback(name);
+				catch (JSONException e) {
+					prependErrorPath(e, m_hasErrorPath, ".", name);
+					throw e;
+				}
 			}
 		}
 
@@ -2181,6 +2218,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 			enforceJson(!m_range.empty && m_range.front == '[', "Expecting array.");
 			m_range.popFront();
 			bool first = true;
+			size_t index = 0;
 			while(true) {
 				m_range.skipWhitespace(&m_line);
 				enforceJson(!m_range.empty, "Missing ']'.");
@@ -2192,7 +2230,12 @@ struct JsonStringSerializer(R, bool pretty = false)
 					m_range.popFront();
 				} else first = false;
 
-				entry_callback();
+				try entry_callback();
+				catch (JSONException e) {
+					prependErrorPath(e, m_hasErrorPath, "[", index, "]");
+					throw e;
+				}
+				index++;
 			}
 		}
 
