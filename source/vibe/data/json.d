@@ -81,6 +81,7 @@ import std.format : FormatSpec, format;
 import std.json : JSONValue, JSONType;
 import std.range;
 import std.string;
+import std.utf : byCodeUnit, byDchar;
 import std.traits;
 import std.typecons : Tuple;
 import std.uuid;
@@ -1322,7 +1323,16 @@ struct Json {
 	Throws a JSONException if any parsing error occured.
 */
 Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
-	if (isForwardRange!R)
+	if (isNarrowString!R)
+{
+	auto units = range.byCodeUnit;
+	scope (exit) range = units.source;
+	return parseJson(units, line, filename);
+}
+
+/// ditto
+Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
+	if (!isNarrowString!R && isForwardRange!R)
 {
 	Json ret;
 	enforceJson(!range.empty, "JSON string is empty.", filename, 0);
@@ -1339,19 +1349,19 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	switch( range.front ){
 		case 'f':
 			enforceJson(range.save.dropOne.startsWith("alse"),
-				"Expected 'false', got '"~range.take(5).to!string~"'.", filename, line);
+				"Expected 'false', got '"~range.byDchar.take(5).to!string~"'.", filename, line);
 			range.popFrontN(5);
 			ret = false;
 			break;
 		case 'n':
 			enforceJson(range.save.dropOne.startsWith("ull"),
-				"Expected 'null', got '"~range.take(4).to!string~"'.", filename, line);
+				"Expected 'null', got '"~range.byDchar.take(4).to!string~"'.", filename, line);
 			range.popFrontN(4);
 			ret = null;
 			break;
 		case 't':
 			enforceJson(range.save.dropOne.startsWith("rue"),
-				"Expected 'true', got '"~range.take(4).to!string~"'.", filename, line);
+				"Expected 'true', got '"~range.byDchar.take(4).to!string~"'.", filename, line);
 			range.popFrontN(4);
 			ret = true;
 			break;
@@ -1383,7 +1393,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
 				enforceJson(range.front == ',' || range.front == ']',
-					format("Expected ']' or ',' - got '%s'.", range.front), filename, line);
+					format("Expected ']' or ',' - got '%s'.", range.byDchar.front), filename, line);
 				if( range.front == ']' ) break;
 				else range.popFront();
 			}
@@ -1407,7 +1417,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing '}' before EOF.", filename, line);
 				enforceJson(range.front == ',' || range.front == '}',
-					format("Expected '}' or ',' - got '%s'.", range.front), filename, line);
+					format("Expected '}' or ',' - got '%s'.", range.byDchar.front), filename, line);
 				if (range.front == '}') break;
 				else range.popFront();
 			}
@@ -1415,7 +1425,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 			ret = obj;
 			break;
 		default:
-			enforceJson(false, format("Expected valid JSON token, got '%s'.", range.take(12)), filename, line);
+			enforceJson(false, format("Expected valid JSON token, got '%s'.", range.byDchar.take(12)), filename, line);
 			assert(false);
 	}
 
@@ -1424,6 +1434,19 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	return ret;
 }
 
+
+@safe unittest {
+	string input = `{"é":"😀"} tail`;
+	assert(parseJson(input)["é"] == "😀");
+	assert(input == " tail");
+}
+
+@safe unittest {
+	string input = "[1 é]";
+	try { parseJson(input); assert(0); }
+	catch (JSONException e) assert(e.msg.endsWith("Expected ']' or ',' - got 'é'."));
+	assert(input == "é]");
+}
 
 unittest { // ensure parseJson works with a generic forward range
 	static struct R {
@@ -2730,6 +2753,15 @@ private string jsonUnescape(R)(ref R range)
 }
 
 private auto skipNumber(R)(ref R s, out bool is_float, out bool is_long_overflow) @safe
+	if (isStringByCodeUnit!R)
+{
+	auto str = s.source;
+	scope (exit) s = str.byCodeUnit;
+	return skipNumber(str, is_float, is_long_overflow);
+}
+
+/// private
+private auto skipNumber(R)(ref R s, out bool is_float, out bool is_long_overflow) @safe
 	if (isNarrowString!R)
 {
 	auto r = s.representation;
@@ -2742,7 +2774,7 @@ private auto skipNumber(R)(ref R s, out bool is_float, out bool is_long_overflow
 
 /// private
 private auto skipNumber(R)(ref R s, out bool is_float, out bool is_long_overflow)
-	if (!isNarrowString!R && isForwardRange!R)
+	if (!isNarrowString!R && !isStringByCodeUnit!R && isForwardRange!R)
 {
 	auto sOrig = s.save;
 	size_t idx = 0;
@@ -2819,6 +2851,17 @@ unittest
 
 /// private
 private string skipJsonString(R)(ref R s, int* line = null)
+	if (isStringByCodeUnit!R)
+{
+	// unwrap so that jsonUnescape can return slices of the input
+	auto str = s.source;
+	scope (exit) s = str.byCodeUnit;
+	return skipJsonString(str, line);
+}
+
+/// private
+private string skipJsonString(R)(ref R s, int* line = null)
+	if (!isStringByCodeUnit!R)
 {
 	// TODO: count or disallow any newlines inside of the string
 	enforceJson(!s.empty && s.front == '"', "Expected '\"' to start string.");
@@ -2849,6 +2892,9 @@ private void skipWhitespace(R)(ref R s, int* line = null)
 		}
 	}
 }
+
+private enum isStringByCodeUnit(R) = is(typeof(R.init.source) S) && isNarrowString!S
+	&& is(R == typeof(S.init.byCodeUnit));
 
 private bool isDigit(dchar ch) @safe nothrow pure { return ch >= '0' && ch <= '9'; }
 
