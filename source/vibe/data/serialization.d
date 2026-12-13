@@ -797,8 +797,18 @@ private template deserializeValueImpl(Serializer, alias Policy) {
 			alias STraits = SubTraits!(Traits, TV);
 			T ret;
 			size_t i = 0;
-			ser.readArray!Traits((sz) { assert(sz == 0 || sz == T.length); }, {
-				assert(i < T.length);
+			// Enforce the array size instead of just asserting so that the
+			// check also applies in builds with assertions disabled, and so
+			// that invalid input reports a regular Exception. Without this,
+			// writing `ret[i]` past the end of the stack-allocated static
+			// array corrupts adjacent stack memory in binaries compiled with
+			// disabled bounds checks.
+			ser.readArray!Traits((sz) {
+				enforce(sz == 0 || sz == T.length,
+					"Array size mismatch - expected '"~T.length.stringof~"', received '"~sz.to!string~"' ("~Policy.stringof~").");
+			}, {
+				enforce(i < T.length,
+					"Array size exceeds static array length - expected at most '"~T.length.stringof~"' elements ("~Policy.stringof~").");
 				ser.beginReadArrayEntry!STraits(i);
 				ret[i] = ser.deserializeValue!(TV, ATTRIBUTES);
 				ser.endReadArrayEntry!STraits(i);
