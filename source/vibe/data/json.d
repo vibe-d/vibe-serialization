@@ -1314,17 +1314,42 @@ struct Json {
 /******************************************************************************/
 
 /**
+	The maximum allowed nesting depth of JSON values.
+
+	Parsing or skipping (see `JsonStringSerializer.skipValue`) values that are
+	nested deeper than this limit fails with a `JSONException` instead of
+	recursing without bounds. Deeply nested input such as `[[[[...` is
+	otherwise handled by recursion whose depth grows with the input nesting
+	level; in server applications such input is commonly processed inside
+	fibers with relatively small stacks (~64-512 KiB), where the resulting
+	call stack exhaustion causes an uncatchable stack overflow that
+	terminates the whole process.
+*/
+enum defaultMaxJsonNestingDepth = 512;
+
+/**
 	Parses the given range as a JSON string and returns the corresponding Json object.
 
 	The range is shrunk during parsing, leaving any remaining text that is not part of
 	the JSON contents.
 
-	Throws a JSONException if any parsing error occured.
+	Throws a JSONException if any parsing error occurs, or if the input is nested
+	deeper than `defaultMaxJsonNestingDepth` levels.
 */
 Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	if (isForwardRange!R)
 {
+	return parseJsonImpl(range, line, filename, 0);
+}
+
+/// ditto
+private Json parseJsonImpl(R)(ref R range, scope int* line, string filename, int depth)
+	if (isForwardRange!R)
+{
 	Json ret;
+	enforceJson(depth <= defaultMaxJsonNestingDepth,
+		"Maximum JSON nesting depth exceeded (limit: " ~ defaultMaxJsonNestingDepth.to!string ~ ").",
+		filename, line);
 	enforceJson(!range.empty, "JSON string is empty.", filename, 0);
 
 	skipWhitespace(range, line);
@@ -1379,7 +1404,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
 				if(range.front == ']') break;
-				arr ~= parseJson(range, line, filename);
+				arr ~= parseJsonImpl(range, line, filename, depth + 1);
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
 				enforceJson(range.front == ',' || range.front == ']',
@@ -1402,7 +1427,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				enforceJson(range.startsWith(":"), "Expected ':' for key '" ~ key ~ "'", filename, line);
 				range.popFront();
 				skipWhitespace(range, line);
-				Json itm = parseJson(range, line, filename);
+				Json itm = parseJsonImpl(range, line, filename, depth + 1);
 				obj[key] = itm;
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing '}' before EOF.", filename, line);
@@ -2266,6 +2291,13 @@ struct JsonStringSerializer(R, bool pretty = false)
 
 		void skipValue() @safe
 		{
+			skipValueImpl(0);
+		}
+
+		private void skipValueImpl(int depth) @safe
+		{
+			enforceJson(depth <= defaultMaxJsonNestingDepth,
+				"Maximum JSON nesting depth exceeded (limit: " ~ defaultMaxJsonNestingDepth.to!string ~ ").");
 			m_range.skipWhitespace(&m_line);
 			switch(m_range.front) {
 			case '[':
@@ -2281,7 +2313,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 						enforceJson(m_range.front == ',', "Expecting ',' or ']'.");
 						m_range.popFront();
 					} else first = false;
-					skipValue();
+					skipValueImpl(depth + 1);
 				}
 				break;
 			case '{':
@@ -2305,7 +2337,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 					enforceJson(!m_range.empty && m_range.front == ':', "Expecting ':', not '"~m_range.front.to!string~"'.");
 					m_range.popFront();
 
-					skipValue();
+					skipValueImpl(depth + 1);
 				}
 				break;
 			case '"':
