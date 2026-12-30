@@ -797,8 +797,18 @@ private template deserializeValueImpl(Serializer, alias Policy) {
 			alias STraits = SubTraits!(Traits, TV);
 			T ret;
 			size_t i = 0;
-			ser.readArray!Traits((sz) { assert(sz == 0 || sz == T.length); }, {
-				assert(i < T.length);
+			// Enforce the array size instead of just asserting so that the
+			// check also applies in builds with assertions disabled, and so
+			// that invalid input reports a regular Exception. Without this,
+			// writing `ret[i]` past the end of the stack-allocated static
+			// array corrupts adjacent stack memory in binaries compiled with
+			// disabled bounds checks.
+			ser.readArray!Traits((sz) {
+				enforce(sz == 0 || sz == T.length,
+					"Array size mismatch - expected '"~T.length.stringof~"', received '"~sz.to!string~"' ("~Policy.stringof~").");
+			}, {
+				enforce(i < T.length,
+					"Array size exceeds static array length - expected at most '"~T.length.stringof~"' elements ("~Policy.stringof~").");
 				ser.beginReadArrayEntry!STraits(i);
 				ret[i] = ser.deserializeValue!(TV, ATTRIBUTES);
 				ser.endReadArrayEntry!STraits(i);
@@ -2349,4 +2359,58 @@ unittest { // bit flag enums
 	const expected = "V(i)(3)";
 	assert(serialize!TestSerializer(Foo.a | Foo.b) == expected, serialize!TestSerializer(Foo.a | Foo.b));
 	assert(deserialize!(TestSerializer, Foo)(expected) == (Foo.a | Foo.b));
+}
+
+/* Static arrays: deserializing an input array with more elements than the
+	destination holds writes past the end of the stack-allocated buffer.
+
+	`deserializeValueDeduced!T` for static array types (`isStaticArray!T`)
+	used plain `assert` statements as the only guards against an oversized
+	input array, both for the size reported by the serializer (`sz`) and
+	for the index of each element written into the destination (`i`).
+	Assertions are stripped in `-release` builds, and when the program is
+	additionally compiled with `-boundscheck=off`, the assignment
+	`ret[i] = ...` into the stack-allocated `ret` array is not bounds
+	checked either. Deserializing a JSON or BSON array with more elements
+	than the destination type holds (e.g. `{"a":[1,2,3,4,5,6]}` serialized
+	into `struct S { int[2] a; }`) then writes values past the end of the
+	stack-allocated buffer, corrupting adjacent stack memory without any
+	diagnostic.
+
+	The fix replaces the `assert` guards with `enforce` checks, which throw
+	a regular `Exception` regardless of build flags whenever the input
+	array contains more elements than the destination static array can
+	hold, or when the serializer reports a size that neither matches
+	`T.length` nor is the "size unknown" indicator `0` (some serializers,
+	such as the BSON serializer and the streaming JSON serializer, never
+	report a size at all). Deserializing arrays with fewer elements than
+	`T.length` (remaining entries keep their `T.init` value) continues to
+	work, preserving existing valid behavior.
+*/
+unittest {
+	import vibe.data.json;
+	import vibe.data.bson;
+	import std.exception : assertThrown;
+
+	static struct S { int[2] a; }
+
+	// oversized JSON array embedded in a document (the triggering example)
+	assertThrown!Exception(deserializeJson!S(parseJsonString(`{"a":[1,2,3,4,5,6]}`)));
+	// ditto, via the streaming JsonStringSerializer, which never reports an
+	// array size and thus relies exclusively on the per-element check above
+	assertThrown!Exception(deserializeJson!S(`{"a":[1,2,3,4,5,6]}`));
+	// oversized JSON array directly into a static array type
+	assertThrown!Exception(deserializeJson!(int[2])(parseJsonString(`[1,2,3,4]`)));
+
+	// oversized BSON array embedded in a document
+	assertThrown!Exception(deserializeBson!S(Bson(["a": Bson([Bson(1), Bson(2), Bson(3), Bson(4)])])));
+	// oversized BSON array directly into a static array type
+	assertThrown!Exception(deserializeBson!(int[2])(Bson([Bson(1), Bson(2), Bson(3), Bson(4)])));
+
+	// arrays with exactly matching length keep deserializing
+	assert(deserializeJson!(int[2])(parseJsonString(`[1,2]`)) == [1, 2]);
+	assert(deserializeBson!(int[2])(Bson([Bson(1), Bson(2)])) == [1, 2]);
+	S s;
+	deserializeJson(s, parseJsonString(`{"a":[3,4]}`));
+	assert(s.a == [3, 4]);
 }
