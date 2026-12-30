@@ -1314,17 +1314,42 @@ struct Json {
 /******************************************************************************/
 
 /**
+	The maximum allowed nesting depth of JSON values.
+
+	Parsing or skipping (see `JsonStringSerializer.skipValue`) values that are
+	nested deeper than this limit fails with a `JSONException` instead of
+	recursing without bounds. Deeply nested input such as `[[[[...` is
+	otherwise handled by recursion whose depth grows with the input nesting
+	level; in server applications such input is commonly processed inside
+	fibers with relatively small stacks (~64-512 KiB), where the resulting
+	call stack exhaustion causes an uncatchable stack overflow that
+	terminates the whole process.
+*/
+enum defaultMaxJsonNestingDepth = 512;
+
+/**
 	Parses the given range as a JSON string and returns the corresponding Json object.
 
 	The range is shrunk during parsing, leaving any remaining text that is not part of
 	the JSON contents.
 
-	Throws a JSONException if any parsing error occured.
+	Throws a JSONException if any parsing error occurs, or if the input is nested
+	deeper than `defaultMaxJsonNestingDepth` levels.
 */
 Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 	if (isForwardRange!R)
 {
+	return parseJsonImpl(range, line, filename, 0);
+}
+
+/// ditto
+private Json parseJsonImpl(R)(ref R range, scope int* line, string filename, int depth)
+	if (isForwardRange!R)
+{
 	Json ret;
+	enforceJson(depth <= defaultMaxJsonNestingDepth,
+		"Maximum JSON nesting depth exceeded (limit: " ~ defaultMaxJsonNestingDepth.to!string ~ ").",
+		filename, line);
 	enforceJson(!range.empty, "JSON string is empty.", filename, 0);
 
 	skipWhitespace(range, line);
@@ -1379,7 +1404,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
 				if(range.front == ']') break;
-				arr ~= parseJson(range, line, filename);
+				arr ~= parseJsonImpl(range, line, filename, depth + 1);
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing ']' before EOF.", filename, line);
 				enforceJson(range.front == ',' || range.front == ']',
@@ -1402,7 +1427,7 @@ Json parseJson(R)(ref R range, scope int* line = null, string filename = null)
 				enforceJson(range.startsWith(":"), "Expected ':' for key '" ~ key ~ "'", filename, line);
 				range.popFront();
 				skipWhitespace(range, line);
-				Json itm = parseJson(range, line, filename);
+				Json itm = parseJsonImpl(range, line, filename, depth + 1);
 				obj[key] = itm;
 				skipWhitespace(range, line);
 				enforceJson(!range.empty, "Missing '}' before EOF.", filename, line);
@@ -2309,6 +2334,13 @@ struct JsonStringSerializer(R, bool pretty = false)
 
 		void skipValue() @safe
 		{
+			skipValueImpl(0);
+		}
+
+		private void skipValueImpl(int depth) @safe
+		{
+			enforceJson(depth <= defaultMaxJsonNestingDepth,
+				"Maximum JSON nesting depth exceeded (limit: " ~ defaultMaxJsonNestingDepth.to!string ~ ").");
 			m_range.skipWhitespace(&m_line);
 			switch(m_range.front) {
 			case '[':
@@ -2324,7 +2356,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 						enforceJson(m_range.front == ',', "Expecting ',' or ']'.");
 						m_range.popFront();
 					} else first = false;
-					skipValue();
+					skipValueImpl(depth + 1);
 				}
 				break;
 			case '{':
@@ -2348,7 +2380,7 @@ struct JsonStringSerializer(R, bool pretty = false)
 					enforceJson(!m_range.empty && m_range.front == ':', "Expecting ':', not '"~m_range.front.to!string~"'.");
 					m_range.popFront();
 
-					skipValue();
+					skipValueImpl(depth + 1);
 				}
 				break;
 			case '"':
@@ -3060,4 +3092,87 @@ unittest { // issue #3
 
 	assertThrown!JSONException(deserializeJson!Config("").a);
 	assert(deserializeJson!Config("{}").a is null);
+}
+
+/*
+	Unbounded recursion when parsing deeply nested JSON: stack exhaustion.
+
+	`parseJson` and `JsonStringSerializer.skipValue` recurse once for every
+	nested '[' (array) or '{' (object) token with no limit on the recursion
+	depth. A small payload such as `[[[[...` (only ~5,000 to 50,000 bytes)
+	is enough to exhaust the parser's call stack.
+
+	This is especially relevant inside vibe.d HTTP servers: each request is
+	handled inside a fiber whose stack is deliberately small (typically
+	64-512 KiB, configurable via `vibe.core.core.setupFiberStack`). The
+	uncatchable SIGSEGV from the resulting stack overflow terminates the
+	whole server process.
+
+	The fix enforces a maximum nesting depth in both `parseJson` and
+	`JsonStringSerializer.skipValue`, failing with a `JSONException`
+	instead of recursing further.
+
+	Why this test uses depth 1000: `dub test` runs unittests on the main
+	thread with the process' default stack (~8 MiB on Linux), where depth
+	1000 parses *successfully* if no depth limit is enforced. Hence,
+	before the fix, `assertThrown!JSONException(...)` below fails cleanly
+	with an assertion error (proving that no depth limit exists), instead
+	of crashing the test runner with a stack overflow - which is exactly
+	what happens on a vibe.d fiber stack (~64-128 KiB) or with payloads of
+	~50,000 nesting levels. After the fix, the depth-1000 payloads throw
+	`JSONException`, while nesting of depth 100 still parses successfully.
+*/
+unittest { // JSON parser must reject excessive nesting instead of overflowing the stack
+	import std.array : replicate;
+	import std.exception : assertThrown;
+
+	enum tooDeep = 1000;
+	enum okDeep = 100; // well within any reasonable limit - must keep parsing
+
+	// deeply nested arrays must be rejected by parseJson
+	{
+		auto payload = "[".replicate(tooDeep) ~ "]".replicate(tooDeep);
+		assertThrown!JSONException(parseJsonString(payload));
+	}
+
+	// deeply nested objects must be rejected by parseJson
+	{
+		auto payload = `{"a":`.replicate(tooDeep) ~ "1" ~ "}".replicate(tooDeep);
+		assertThrown!JSONException(parseJsonString(payload));
+	}
+
+	// a deeply nested unknown field must be rejected by JsonStringSerializer.skipValue
+	{
+		static struct S { int i; }
+		auto payload = `{"i":1,"unknown":` ~ "[".replicate(tooDeep) ~ "]".replicate(tooDeep) ~ "}";
+		assertThrown!JSONException(deserializeJson!S(payload));
+	}
+
+	// a nested object in an unknown field must keep being skipped
+	{
+		static struct S { int i; }
+		assert(deserializeJson!S(`{"i":1,"unknown":{"a":{"b":2}}}`).i == 1);
+	}
+
+	// nesting within the limit must still parse (both arrays and objects)
+	{
+		auto j = parseJsonString("[".replicate(okDeep) ~ "]".replicate(okDeep));
+		size_t depth;
+		while (depth < okDeep - 1) {
+			assert(j.type == Json.Type.array && j.length == 1);
+			j = j[0];
+			depth++;
+		}
+		assert(j.type == Json.Type.array && j.length == 0);
+	}
+	{
+		auto j = parseJsonString(`{"a":`.replicate(okDeep) ~ "1" ~ "}".replicate(okDeep));
+		size_t depth;
+		while (depth < okDeep) {
+			assert(j.type == Json.Type.object);
+			j = j["a"];
+			depth++;
+		}
+		assert(j.type == Json.Type.int_ && j.get!long == 1);
+	}
 }
